@@ -572,3 +572,43 @@ correlation criteria, and is then routed to a quickfix endpoint. The
 response is then converted to a
 JSON-formatted string and sent back to the HTTP server endpoint to be
 provided as the web response.
+
+=== Full recording for a latency-sensitive session
+
+QuickFIX/J's file message store retains outgoing messages for resend and tracks sequence numbers.
+To archive incoming and outgoing engine log frames separately, inject a log factory when creating the component:
+
+[source,java]
+----
+LogFactory events = new SLF4JLogFactory(settings);
+component.setLogFactory(id -> {
+    try {
+        // Configure a distinct directory for each complete SessionID, including its qualifier.
+        return new MappedFixLog(archiveDirectories.get(id), events.create(id));
+    } catch (IOException e) {
+        throw new UncheckedIOException(e);
+    }
+});
+----
+
+Each session writes raw encoded frames to `received.fix` and `sent.fix` in its own directory.
+The writer encodes each QuickFIX/J log callback using QuickFIX/J's configured charset. Capture below
+the engine if you also need bytes rejected before it calls the logger. The companion `.length` files
+publish the committed prefixes for process restart. Keep them with their data files. Clean close
+truncates the sparse tails. The session's normal close releases both logs and the event delegate.
+Session reset preserves the append-only message files. Archive or rotate the directory after stopping
+the session. This recording policy relies on the OS page cache; a business acknowledgement requiring
+power-loss durability needs an explicit durability barrier.
+
+For Linux 5.14+ on a filesystem supporting writable page population, the optional Python 3 helper
+in `components/camel-quickfix/examples/full-recording/prepare_archive.py` can run on a housekeeping CPU:
+
+[source,shell]
+----
+python3 prepare_archive.py /data/fix/session-a /data/fix/session-b
+----
+
+It prepares up to approximately 8 MiB ahead in 2 MiB steps and polls every 40 ms. It only touches
+already mapped file capacity, never writes application payloads, and coordinates with clean truncation.
+Stop the helper before moving or deleting archive directories. Repeat the comparison with the same
+heap, FileStore, offered load and recording at both ends. Verify the stopped files independently.
