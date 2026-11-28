@@ -26,6 +26,7 @@ import quickfix.FieldMap;
 import quickfix.FieldNotFound;
 import quickfix.Message;
 import quickfix.SessionID;
+import quickfix.field.ClOrdID;
 import quickfix.field.MsgType;
 import quickfix.field.SenderCompID;
 import quickfix.field.TargetCompID;
@@ -66,6 +67,19 @@ public class MessagePredicate {
             }
         }
         return true;
+    }
+
+    // Criteria can be added after registration, but existing required fields cannot be removed.
+    // Subclasses may implement their own matching semantics.
+    final String requiredClOrdID() {
+        if (getClass() == MessagePredicate.class) {
+            for (Field<String> criterion : bodyCriteria) {
+                if (criterion.getField() == ClOrdID.FIELD) {
+                    return criterion.getObject();
+                }
+            }
+        }
+        return null;
     }
 
     public MessagePredicate withField(int tag, String value) {

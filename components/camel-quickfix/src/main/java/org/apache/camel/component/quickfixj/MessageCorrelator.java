@@ -16,9 +16,11 @@
  */
 package org.apache.camel.component.quickfixj;
 
-import java.util.List;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -26,101 +28,123 @@ import org.apache.camel.Exchange;
 import org.apache.camel.ExchangeTimedOutException;
 import quickfix.Message;
 import quickfix.SessionID;
+import quickfix.field.ClOrdID;
 
 public class MessageCorrelator implements QuickfixjEventListener {
     public static final long DEFAULT_CORRELATION_TIMEOUT = 1000L;
-    private final List<MessageCorrelationRule> rules = new CopyOnWriteArrayList<>();
+    private final Set<Reply> pending = new LinkedHashSet<>();
+    private final Map<String, Reply> byClOrdID = new HashMap<>();
+    private Reply[] snapshot;
 
-    public Callable<Message> getReply(Exchange exchange) {
-
-        MessagePredicate messageCriteria = (MessagePredicate) exchange.getProperty(QuickfixjProducer.CORRELATION_CRITERIA_KEY);
-        if (messageCriteria == null) {
-            // without criteria no message can be matched as the reply
+    public synchronized Callable<Message> getReply(Exchange exchange) {
+        MessagePredicate criteria = (MessagePredicate) exchange.getProperty(QuickfixjProducer.CORRELATION_CRITERIA_KEY);
+        if (criteria == null) {
             throw new IllegalArgumentException(
                     "An InOut exchange needs the " + QuickfixjProducer.CORRELATION_CRITERIA_KEY
                                                + " exchange property (a MessagePredicate) to match the reply."
                                                + " Set the property, or send the message with the InOnly exchange pattern.");
         }
-        final MessageCorrelationRule correlationRule = new MessageCorrelationRule(exchange, messageCriteria);
-        rules.add(correlationRule);
+        long timeout = exchange.getProperty(QuickfixjProducer.CORRELATION_TIMEOUT_KEY, DEFAULT_CORRELATION_TIMEOUT, Long.class);
+        Reply reply = new Reply(exchange, criteria, timeout);
+        pending.add(reply);
+        if (reply.key != null) {
+            byClOrdID.putIfAbsent(reply.key, reply);
+        }
+        snapshot = null;
+        return reply;
+    }
 
-        final long timeout = exchange.getProperty(
-                QuickfixjProducer.CORRELATION_TIMEOUT_KEY,
-                DEFAULT_CORRELATION_TIMEOUT, Long.class);
-
-        return new Callable<Message>() {
-            @Override
-            public Message call() throws Exception {
-                try {
-                    if (!correlationRule.getLatch().await(timeout, TimeUnit.MILLISECONDS)) {
-                        throw new ExchangeTimedOutException(correlationRule.getExchange(), timeout);
-                    }
-                    return correlationRule.getReplyMessage();
-                } finally {
-                    // a rule that got no reply (timeout, interrupt) must not stay registered
-                    rules.remove(correlationRule);
-                }
+    public synchronized void cancelReply(Exchange exchange) {
+        pending.removeIf(reply -> {
+            if (reply.exchange != exchange) {
+                return false;
             }
-        };
+            byClOrdID.remove(reply.key, reply);
+            snapshot = null;
+            return true;
+        });
     }
 
-    /**
-     * Removes the correlation rules of the given exchange, for a request that was not sent so no reply will come.
-     */
-    public void cancelReply(Exchange exchange) {
-        rules.removeIf(rule -> rule.getExchange() == exchange);
+    synchronized int pendingReplies() {
+        return pending.size();
     }
 
-    /**
-     * The number of correlation rules that wait for a reply. Package-private, for tests.
-     */
-    int pendingReplies() {
-        return rules.size();
+    private synchronized boolean remove(Reply reply) {
+        if (!pending.remove(reply)) {
+            return false;
+        }
+        byClOrdID.remove(reply.key, reply);
+        snapshot = null;
+        return true;
     }
 
     @Override
     public void onEvent(QuickfixjEventCategory eventCategory, SessionID sessionID, Message message) throws Exception {
-        if (message != null) {
-            for (MessageCorrelationRule rule : rules) {
-                if (rule.getMessageCriteria().evaluate(message)) {
-                    rule.setReplyMessage(message);
-                    rules.remove(rule);
-                    rule.getLatch().countDown();
-                }
+        if (message == null) {
+            return;
+        }
+        Reply exact = null;
+        Reply[] candidates = null;
+        synchronized (this) {
+            if (pending.isEmpty()) {
+                return;
             }
+            if (pending.size() == byClOrdID.size()) {
+                if (message.isSetField(ClOrdID.FIELD)) {
+                    exact = byClOrdID.get(message.getString(ClOrdID.FIELD));
+                }
+            } else {
+                // A broad predicate, custom evaluate(), or overlapping key must see the same event
+                // in registration order. Never invoke user predicates while holding the registry lock.
+                if (snapshot == null) {
+                    snapshot = pending.toArray(Reply[]::new);
+                }
+                candidates = snapshot;
+            }
+        }
+        if (candidates != null) {
+            for (Reply reply : candidates) {
+                reply.match(message);
+            }
+        } else if (exact != null) {
+            exact.match(message);
         }
     }
 
-    private static class MessageCorrelationRule {
+    private final class Reply extends CountDownLatch implements Callable<Message> {
         private final Exchange exchange;
-        private final CountDownLatch latch = new CountDownLatch(1);
-        private final MessagePredicate messageCriteria;
+        private final MessagePredicate criteria;
+        private final String key;
+        private final long timeout;
+        private Message message;
 
-        private Message replyMessage;
-
-        MessageCorrelationRule(Exchange exchange, MessagePredicate messageCriteria) {
+        Reply(Exchange exchange, MessagePredicate criteria, long timeout) {
+            super(1);
             this.exchange = exchange;
-            this.messageCriteria = messageCriteria;
+            this.criteria = criteria;
+            this.key = criteria.requiredClOrdID();
+            this.timeout = timeout;
         }
 
-        public void setReplyMessage(Message message) {
-            this.replyMessage = message;
+        void match(Message candidate) {
+            if (criteria.evaluate(candidate) && remove(this)) {
+                message = candidate;
+                countDown();
+            }
         }
 
-        public Message getReplyMessage() {
-            return replyMessage;
-        }
-
-        public CountDownLatch getLatch() {
-            return latch;
-        }
-
-        public Exchange getExchange() {
-            return exchange;
-        }
-
-        public MessagePredicate getMessageCriteria() {
-            return messageCriteria;
+        @Override
+        public Message call() throws Exception {
+            try {
+                if (!await(timeout, TimeUnit.MILLISECONDS)) {
+                    throw new ExchangeTimedOutException(exchange, timeout);
+                }
+                return message;
+            } finally {
+                if (getCount() != 0) {
+                    remove(this);
+                }
+            }
         }
     }
 }
